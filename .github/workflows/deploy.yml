@@ -1,0 +1,111 @@
+name: Deploy Infrastructure
+
+on:
+  workflow_dispatch:
+    inputs:
+      action:
+        description: 'Action to perform'
+        required: true
+        default: 'apply'
+        type: choice
+        options:
+          - apply
+          - destroy
+  push:
+    branches:
+      - main
+    paths:
+      - 'Terraform/**'
+      - 'app/**'
+      - '.github/workflows/deploy.yml'
+
+env:
+  AWS_REGION: us-east-2
+  TF_VERSION: 1.5.0
+
+jobs:
+  terraform:
+    name: 'Terraform ${{ github.event.inputs.action || ''apply'' }}'
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: ./Terraform/Modules-Dev-Code-Dev
+
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+
+    - name: Configure AWS Credentials
+      uses: aws-actions/configure-aws-credentials@v4
+      with:
+        aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+        aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+        aws-region: ${{ env.AWS_REGION }}
+
+    - name: Setup Terraform
+      uses: hashicorp/setup-terraform@v3
+      with:
+        terraform_version: ${{ env.TF_VERSION }}
+
+    - name: Terraform Format Check
+      run: terraform fmt -check -recursive
+      continue-on-error: true
+
+    - name: Terraform Init
+      run: terraform init
+
+    - name: Terraform Validate
+      run: terraform validate
+
+    - name: Terraform Plan
+      if: github.event.inputs.action != 'destroy'
+      run: terraform plan -no-color
+      continue-on-error: false
+
+    - name: Terraform Apply
+      if: github.event.inputs.action == 'apply' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
+      run: terraform apply -auto-approve
+
+    - name: Terraform Destroy
+      if: github.event.inputs.action == 'destroy'
+      run: terraform destroy -auto-approve
+
+    - name: Get ALB DNS Name
+      if: github.event.inputs.action != 'destroy'
+      id: alb-dns
+      run: |
+        ALB_DNS=$(terraform output -raw alb_dns_name)
+        echo "alb_dns=$ALB_DNS" >> $GITHUB_OUTPUT
+        echo "### Deployment Complete! 🚀" >> $GITHUB_STEP_SUMMARY
+        echo "" >> $GITHUB_STEP_SUMMARY
+        echo "**ALB DNS:** http://$ALB_DNS" >> $GITHUB_STEP_SUMMARY
+        echo "" >> $GITHUB_STEP_SUMMARY
+        echo "**Endpoints:**" >> $GITHUB_STEP_SUMMARY
+        echo "- Root: http://$ALB_DNS/" >> $GITHUB_STEP_SUMMARY
+        echo "- Health: http://$ALB_DNS/health" >> $GITHUB_STEP_SUMMARY
+
+    - name: Test API
+      if: github.event.inputs.action != 'destroy'
+      run: |
+        ALB_DNS="${{ steps.alb-dns.outputs.alb_dns }}"
+        echo "Testing API at http://$ALB_DNS"
+        
+        # Wait for ALB to be fully ready
+        sleep 60
+        
+        # Test root endpoint
+        ROOT_STATUS=$(curl -s -o /dev/null -w "%{http_code}" "http://$ALB_DNS/")
+        echo "Root endpoint status: $ROOT_STATUS"
+        
+        # Test health endpoint
+        HEALTH_STATUS=$(curl -s -o /dev/null -w "%{http_code}" "http://$ALB_DNS/health")
+        echo "Health endpoint status: $HEALTH_STATUS"
+        
+        if [ "$ROOT_STATUS" -eq 200 ] && [ "$HEALTH_STATUS" -eq 200 ]; then
+          echo "✅ API tests passed!"
+          echo "### API Tests Passed! ✅" >> $GITHUB_STEP_SUMMARY
+        else
+          echo "❌ API tests failed!"
+          echo "### API Tests Failed! ❌" >> $GITHUB_STEP_SUMMARY
+          exit 1
+        fi
